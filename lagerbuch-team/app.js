@@ -1276,8 +1276,18 @@ function toast(msg,error=false){const t=$('#toast');t.hidden=false;t.className='
 function syncLabel(){let n=state.outbox.length,role=currentRole();return busy?['Synchronisierung läuft …',false]:lastError?[lastError+(n?' · '+n+' ausstehend':''),true]:!navigator.onLine?[n+' ausstehend · offline',true]:!tokenValid()?['Google-Anmeldung erforderlich'+(n?' · '+n+' ausstehend':''),true]:!state.folderId?['Lagerbuch noch nicht eingerichtet',true]:!canBook()?[(role==='pending'?'Wartet auf Freigabe':role==='revoked'?'Konto gesperrt':'Kontofreigabe erforderlich'),true]:n?[n+' Änderungen ausstehend',true]:state.lastSync?['Synchronisiert · '+new Date(state.lastSync).toLocaleString('de-DE'),false]:['Bereit zum Abgleich',false]}
 function syncStatus(){const [label,warn]=syncLabel();$('#status').textContent=label;$('#statusdot').className='dot'+(warn?' offline':'');let el=$('#syncbar');if(el){el.className='syncbar'+(warn?' warn':'');el.firstElementChild.textContent=label;el.lastElementChild.textContent=state.outbox.length+' ausstehend'}}
 const GOOGLE_CLIENT_ID='347941912083-p5ubbqpfmoerpo1tpdkdl6s8ndd44jdg.apps.googleusercontent.com';
-let credential='', tokenExpires=0, roster=[];
-const tokenValid=()=>!!credential&&Date.now()<tokenExpires;
+let credential='', tokenExpires=0, roster=[], session=null;
+const SESSION_STORE=STORE+'-session-v3';
+try{const saved=JSON.parse(localStorage.getItem(SESSION_STORE)||'null');if(saved&&saved.account===state.config.account&&/^[a-f0-9]{64}$/.test(saved.key)&&Number.isFinite(saved.expires))session=saved;}catch{}
+const sessionValid=()=>!!session&&Date.now()<session.expires;
+const tokenValid=()=>sessionValid()||!!credential&&Date.now()<tokenExpires;
+function clearSession(){session=null;credential='';tokenExpires=0;try{localStorage.removeItem(SESSION_STORE)}catch{}}
+function newSessionKey(){return Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')}
+function saveSession(key,expires,account){
+ session={key,expires,account};
+ try{localStorage.setItem(SESSION_STORE,JSON.stringify(session));return true}catch{return false}
+}
+
 const validEndpoint=s=>/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(String(s));
 const TEAM_ENDPOINT='https://script.google.com/macros/s/AKfycbzVBhjQKOgtsyJ_AgtAvJqX8InTMMrT1OHqwL1pKkiqErOI6dfU_Z425zfr6VcNR0Le/exec';
 if(state.endpoint!==TEAM_ENDPOINT&&validEndpoint(TEAM_ENDPOINT))persist({...state,endpoint:TEAM_ENDPOINT});
@@ -1291,9 +1301,18 @@ function userFromCredential(t){
 async function api(action,extra={}){
  if(!tokenValid())throw Error('Bitte Google-Anmeldung erneuern.');
  if(!validEndpoint(state.endpoint))throw Error('Team-Adresse fehlt.');
- const response=await fetch(state.endpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action,token:credential,...extra}),redirect:'follow',cache:'no-store'});
+ const auth=sessionValid()?{session:session.key}:{token:credential};
+ const response=await fetch(state.endpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action,...auth,...extra}),redirect:'follow',cache:'no-store'});
  if(!response.ok)throw Error('Google-Teamdienst ist nicht erreichbar.');
- const r=await response.json();if(!r.ok)throw Error(r.error||'Team-Abgleich fehlgeschlagen.');return r;
+ const r=await response.json();
+ if(!r.ok){
+  if(['SESSION_EXPIRED','SESSION_REVOKED'].includes(r.code)){
+   clearSession();
+   if(r.code==='SESSION_REVOKED')persist({...state,role:'',events:[]});
+  }
+  throw Error(r.error||'Team-Abgleich fehlgeschlagen.');
+ }
+ return r;
 }
 function acceptResponse(r){
  if(state.config.account&&r.user.sub!==state.config.account)throw Error('Dieses Gerät gehört bereits zu einem anderen Google-Konto. Keine Daten vermischt.');
@@ -1308,11 +1327,23 @@ function login(){
   $('#teamConnect').onclick=()=>{let u=$('#teamEndpoint').value.trim();if(!validEndpoint(u))return toast('Keine gültige Team-Adresse.',true);if(persist({...state,endpoint:u})){closeModal();login()}};return;
  }
  if(!window.google?.accounts?.id)return toast('Google-Anmeldedienst lädt. Bitte erneut versuchen.',true);
- modal('<div class="between"><h2>Mit eigenem Google-Konto anmelden</h2><button class="btn close">×</button></div><p>Wähle dein persönliches Konto. Du erteilst keinen Zugriff auf dein Google Drive.</p><div id="googleButton"></div>');
+ modal('<div class="between"><h2>Mit eigenem Google-Konto anmelden</h2><button class="btn close">×</button></div><p>Wähle dein persönliches Konto. Du erteilst keinen Zugriff auf dein Google Drive.</p><label class="row small" style="margin-bottom:14px"><input type="checkbox" id="rememberSession" checked style="width:auto;min-height:0"> Auf diesem Gerät 30 Tage angemeldet bleiben</label><p class="help">Nur auf eigenen oder geschützten Geräten aktivieren.</p><div id="googleButton"></div>');
  google.accounts.id.initialize({client_id:GOOGLE_CLIENT_ID,auto_select:false,callback:async ({credential:t})=>{
   const p=userFromCredential(t);if(state.config.account&&p.sub!==state.config.account)return toast('Bitte das bisherige Konto für dieses Gerät verwenden.',true);
-  credential=t;lastError='';tokenExpires=Number(p.exp||0)*1000-30000;closeModal();
-  try{const r=await api('sync',{events:[]});acceptResponse(r);render();if(r.setupNeeded&&!r.role)claimDialog();else await sync()}catch(e){credential='';tokenExpires=0;lastError=e.message;render();toast(e.message,true)}
+  if(busy)return toast('Bitte aktuellen Abgleich abwarten.');
+  const remember=$('#rememberSession')?.checked===true;busy=true;
+  clearSession();credential=t;lastError='';tokenExpires=Number(p.exp||0)*1000-30000;closeModal();
+  try{
+   const key=remember?newSessionKey():'';
+   const r=await api('login',{newSession:key,device:state.config.deviceName||p.name||'Android / Web',events:[]});
+   if(r.sessionVersion!==3)throw Error('Bitte zuerst die Google-Team-Verbindung aktualisieren.');
+   acceptResponse(r);
+   if(remember&&r.sessionExpires&&r.role!=='revoked'){
+    const saved=saveSession(key,Number(r.sessionExpires),r.user.sub);credential='';tokenExpires=0;
+    toast(saved?'Angemeldet – 30 Tage gültig.':'Sitzung nur vorübergehend gespeichert. Browser-Einstellungen prüfen.',!saved);
+   }
+   busy=false;render();if(r.setupNeeded&&!r.role)claimDialog();else await sync();
+  }catch(e){clearSession();lastError=e.message;render();toast(e.message,true)}finally{busy=false;syncStatus()}
  }});
  google.accounts.id.renderButton($('#googleButton'),{theme:'outline',size:'large',text:'signin_with',locale:'de'});
 }
@@ -1323,17 +1354,21 @@ function claimDialog(){
 async function sync(show=false){
  if(busy)return false;
  if(!navigator.onLine){if(show)toast('Offline: Buchungen bleiben auf diesem Gerät.');syncStatus();return false}
- if(!tokenValid()){if(show)login();syncStatus();return false}
+ if(!tokenValid()){if(show)login();$('#connect').textContent='Mit Google anmelden';syncStatus();return false}
  busy=true;lastError='';syncStatus();
+ const previousRole=currentRole(),previousEvents=JSON.stringify(state.events),previousCount=state.outbox.length;
  try{
-  // Resolve permissions before submitting offline data; the server checks again for every batch.
-  const check=await api('sync',{events:[]});acceptResponse(check);
-  if(!canBook()){lastError=currentRole()==='revoked'?'Konto gesperrt – Entnahmen bleiben lokal':currentRole()==='pending'?'Konto wartet auf Freigabe':'Kontofreigabe erforderlich';return false}
+  // Server-side authorization precedes every batch. Single request per sync.
   const batch=state.outbox.slice(0,100);
-  if(batch.length){const r=await api('sync',{events:batch});acceptResponse(r);if(!canBook()){lastError='Konto nicht freigeschaltet.';return false}}
+  const r=await api('sync',{events:batch});acceptResponse(r);
+  if(!canBook()){lastError=currentRole()==='revoked'?'Konto gesperrt – Entnahmen bleiben lokal':currentRole()==='pending'?'Konto wartet auf Freigabe':'Kontofreigabe erforderlich';return false}
   if(show)toast('Team-Abgleich erfolgreich.');return true;
  }catch(e){lastError=e.message||'Abgleich fehlgeschlagen';if(show)toast(lastError,true);return false}
- finally{busy=false;render();if(state.outbox.length&&!lastError&&navigator.onLine&&tokenValid()&&canBook())setTimeout(()=>sync(),100)}
+ finally{
+  busy=false;
+  if(previousRole!==currentRole()||previousEvents!==JSON.stringify(state.events)||previousCount!==state.outbox.length||!tokenValid())render();else syncStatus();
+  if(state.outbox.length&&!lastError&&navigator.onLine&&tokenValid()&&canBook())setTimeout(()=>sync(),100)
+ }
 }
 async function requestDevice(){
  if(!tokenValid())return login();
@@ -1415,9 +1450,17 @@ function renderWelcome(){
  $('#welcomeAction').onclick=()=>!tokenValid()?login():role?sync(true):requestDevice();
  if($('#adminSetup'))$('#adminSetup').onclick=claimDialog;
 }
-function settings(){if(!tokenValid()){login();return}modal('<div class="between"><h2>Google Drive · Team</h2><button class="btn close">×</button></div><p><strong>'+esc(state.config.accountName)+'</strong></p><p class="help">Die Google-Anmeldung kann nach Ablauf erneut erforderlich sein. Offline-Buchungen bleiben lokal gespeichert.</p><div class="stack"><button id="syncNow" class="btn primary wide">Jetzt abgleichen</button>'+(adminRole()?'<button id="manageDevices" class="btn wide">Mitarbeiterkonten verwalten</button>':'')+'<button id="backup" class="btn wide">Lokale Sicherung herunterladen</button><button id="signout" class="btn wide">Google-Verbindung pausieren</button></div>');
+function settings(){
+ if(!tokenValid()){login();return}
+ modal('<div class="between"><h2>Google Drive · Team</h2><button class="btn close">×</button></div><p><strong>'+esc(state.config.accountName)+'</strong></p><p class="help">'+(sessionValid()?'Angemeldet bis '+esc(new Date(session.expires).toLocaleDateString('de-DE'))+'. Automatischer Abgleich bei geöffneter App.':'Vorübergehend angemeldet. Bei Ablauf erneut anmelden.')+' Offline-Buchungen bleiben lokal gespeichert.</p><div class="stack"><button id="syncNow" class="btn primary wide">Jetzt abgleichen</button>'+(adminRole()?'<button id="manageDevices" class="btn wide">Mitarbeiterkonten verwalten</button>':'')+'<button id="backup" class="btn wide">Lokale Sicherung herunterladen</button>'+(sessionValid()?'<button id="logoutOthers" class="btn wide">Alle anderen Sitzungen abmelden</button>':'')+'<button id="signout" class="btn wide">Hier abmelden</button></div><p class="help">Bei einem verlorenen Gerät kannst du alle anderen Sitzungen deines Kontos beenden. Lokale Daten auf dem verlorenen Gerät lassen sich nicht aus der Ferne löschen.</p>');
  $('#syncNow').onclick=()=>{closeModal();sync(true)};if($('#manageDevices'))$('#manageDevices').onclick=manageDevices;
- $('#signout').onclick=()=>{credential='';tokenExpires=0;closeModal();render();toast('Google-Verbindung pausiert. Lokal gespeicherte Entnahmen bleiben erhalten.')};
+ if($('#logoutOthers'))$('#logoutOthers').onclick=async()=>{if(!confirm('Alle anderen angemeldeten Geräte dieses Google-Kontos abmelden? Dieses Gerät bleibt angemeldet.'))return;try{await api('logoutOthers');toast('Andere Sitzungen wurden abgemeldet.')}catch(e){toast(e.message,true)}};
+ $('#signout').onclick=async()=>{
+  if(busy)return toast('Bitte aktuellen Abgleich abwarten.');
+  if(sessionValid()&&!navigator.onLine)return toast('Zum sicheren Abmelden bitte mit dem Internet verbinden.',true);
+  if(sessionValid()){busy=true;try{await api('logout')}catch(e){return toast(e.message,true)}finally{busy=false}}
+  clearSession();persist({...state,role:'',events:[]});lastError='';closeModal();render();toast('Abgemeldet. Ausstehende Entnahmen bleiben gespeichert.');
+ };
  $('#backup').onclick=()=>downloadURL(URL.createObjectURL(new Blob([JSON.stringify({format:'qr-lagerbuch-team-backup-v2',state},null,2)],{type:'application/json'})),'Lagerbuch-Team-Sicherung.json');
 }
 function downloadURL(url,name){let link=document.createElement('a');link.href=url;link.download=name;link.click()}

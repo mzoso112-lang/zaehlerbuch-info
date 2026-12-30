@@ -1,5 +1,5 @@
-const CACHE='qr-lagerbuch-team-v2-20261230';
-const ASSETS=['./','./index.html','./app.js','./manifest.webmanifest','./icon.png','./icon-512.png','./hilfe.html','./datenschutz.html'];
+const CACHE='qr-lagerbuch-team-v3-20261230';
+const ASSETS=['./','./index.html','./app.js','./app.js?v=3','./manifest.webmanifest','./icon.png','./icon-512.png','./hilfe.html','./datenschutz.html'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('qr-lagerbuch-team-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
